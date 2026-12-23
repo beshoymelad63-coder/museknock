@@ -39,10 +39,7 @@ export async function handleMcp(
   role: McpRole,
   env?: WorkerEnv['Bindings'],
 ): Promise<Response> {
-  const origin = request.headers.get('Origin')
-  if (origin !== null && origin !== new URL(request.url).origin) {
-    return new Response('Forbidden origin', { status: 403 })
-  }
+  // Bearer token already verified by caller; Muse egress adds a foreign Origin.
   if (request.method !== 'POST') {
     return new Response(null, { status: 405, headers: { Allow: 'POST' } })
   }

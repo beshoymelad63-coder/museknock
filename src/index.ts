@@ -57,6 +57,7 @@ app.get('/health', async (c) => {
     app: 'muse-on-telegram',
     ok: true,
     telegramConfigured: Boolean(env.TELEGRAM_BOT_TOKEN),
+    telegramDownloadQueue: true,
     webhookSecretSet: Boolean(env.TELEGRAM_WEBHOOK_SECRET),
     allowedUserSet: Boolean(env.TELEGRAM_ALLOWED_USER_ID),
     chatIdSet: Boolean(env.TELEGRAM_CHAT_ID),

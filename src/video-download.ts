@@ -10,8 +10,29 @@ const COBALT = [
   'https://cobaltapi.squair.xyz',
 ]
 
+// Cobalt sits behind Cloudflare, which sometimes answers 403 (error 1010)
+// to requests without a browser-like User-Agent.
+const BROWSER_HEADERS = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  Accept: 'application/json',
+  'Accept-Language': 'en-US,en;q=0.9',
+}
+
 export type DownloadKind = 'video' | 'audio'
 export type DownloadChoice = DownloadKind | 'both'
+
+/** A download job handed to background execution (Durable Object alarm). */
+export type DownloadJob = {
+  chatId: number
+  url: string
+  choice: DownloadChoice
+}
+
+/** Queues a job for background execution; reports whether it was a duplicate. */
+export type DownloadEnqueue = (job: DownloadJob) => Promise<{ duplicate: boolean }>
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 export function extractVideoUrl(text: string): string | null {
   const m = text.match(/https?:\/\/[^\s]+/i)
@@ -37,28 +58,33 @@ function absoluteTikwm(value: unknown): string | null {
 }
 
 async function resolveTikTok(url: string, kind: DownloadKind): Promise<string | null> {
-  const r = await fetch(`https://www.tikwm.com/api/?url=${encodeURIComponent(url)}`, {
-    headers: { 'User-Agent': 'Mozilla/5.0' },
-  })
-  const j: any = await r.json().catch(() => null)
-  if (kind === 'audio') {
-    return (
-      absoluteTikwm(j?.data?.music) ||
-      absoluteTikwm(j?.data?.music_info?.play) ||
-      absoluteTikwm(j?.data?.music_info?.play_url) ||
-      absoluteTikwm(j?.data?.audio)
-    )
+  try {
+    const r = await fetch(`https://www.tikwm.com/api/?url=${encodeURIComponent(url)}`, {
+      headers: BROWSER_HEADERS,
+      signal: AbortSignal.timeout(30_000),
+    })
+    const j: any = await r.json().catch(() => null)
+    if (kind === 'audio') {
+      return (
+        absoluteTikwm(j?.data?.music) ||
+        absoluteTikwm(j?.data?.music_info?.play) ||
+        absoluteTikwm(j?.data?.music_info?.play_url) ||
+        absoluteTikwm(j?.data?.audio)
+      )
+    }
+    return absoluteTikwm(j?.data?.hdplay) || absoluteTikwm(j?.data?.play)
+  } catch {
+    return null
   }
-  return absoluteTikwm(j?.data?.hdplay) || absoluteTikwm(j?.data?.play)
 }
 
 async function cobaltOnce(base: string, body: unknown, kind: DownloadKind): Promise<string | null> {
   try {
     const r = await fetch(`${base}/`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      headers: { ...BROWSER_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(45000),
+      signal: AbortSignal.timeout(45_000),
     })
     const j: any = await r.json().catch(() => null)
     if ((j?.status === 'redirect' || j?.status === 'tunnel') && j.url) return j.url
@@ -72,40 +98,59 @@ async function cobaltOnce(base: string, body: unknown, kind: DownloadKind): Prom
   return null
 }
 
-async function resolveCobalt(url: string, kind: DownloadKind): Promise<string | null> {
+/**
+ * Ordered resolve attempts for one download. The working YouTube relay is
+ * flaky per attempt (403s, disconnects, relay.all_instances_failed), so the
+ * plan retries it several times, stepping quality down, before trying the
+ * remaining instances. Each attempt is one resolve call; the caller also
+ * retries when the resolved file turns out empty or unusable.
+ */
+function resolveAttempts(url: string, kind: DownloadKind): Array<() => Promise<string | null>> {
   const isYouTube = /(youtube\.com|youtu\.be)/i.test(url)
-  // YouTube via the relay is flaky per attempt (relay.all_instances_failed),
-  // so retry the working instance, stepping quality down, before giving up.
+  const isTikTok = /tiktok\.com/i.test(url)
+  const attempts: Array<() => Promise<string | null>> = []
+  if (isTikTok) {
+    attempts.push(
+      () => resolveTikTok(url, kind),
+      () => resolveTikTok(url, kind),
+      () => resolveTikTok(url, kind),
+    )
+  }
   const bodies: unknown[] =
     kind === 'audio'
       ? [
           { url, downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '128' },
           { url, downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '128' },
           { url, downloadMode: 'audio', audioFormat: 'mp3' },
+          { url, downloadMode: 'audio', audioFormat: 'mp3' },
+          { url, downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '64' },
         ]
       : isYouTube
         ? [
             { url, videoQuality: '720' },
             { url, videoQuality: '720' },
             { url, videoQuality: '480' },
+            { url, videoQuality: '480' },
+            { url, videoQuality: '360' },
             { url, videoQuality: '360' },
           ]
-        : [{ url, videoQuality: '720' }]
-  for (const body of bodies) {
-    const hit = await cobaltOnce(COBALT[0], body, kind)
-    if (hit) return hit
-  }
-  for (const base of COBALT.slice(1)) {
-    const hit = await cobaltOnce(base, bodies[0], kind)
-    if (hit) return hit
-  }
-  return null
+        : [
+            { url, videoQuality: '720' },
+            { url, videoQuality: '720' },
+            { url, videoQuality: '480' },
+          ]
+  for (const body of bodies) attempts.push(() => cobaltOnce(COBALT[0], body, kind))
+  for (const base of COBALT.slice(1)) attempts.push(() => cobaltOnce(base, bodies[0], kind))
+  return attempts
 }
 
 export async function resolveDownloadUrl(url: string, kind: DownloadKind): Promise<string | null> {
-  return /tiktok\.com/i.test(url)
-    ? (await resolveTikTok(url, kind)) || (await resolveCobalt(url, kind))
-    : resolveCobalt(url, kind)
+  for (const attempt of resolveAttempts(url, kind)) {
+    const hit = await attempt()
+    if (hit) return hit
+    await sleep(600)
+  }
+  return null
 }
 
 async function tg(token: string, method: string, body: unknown) {
@@ -117,13 +162,24 @@ async function tg(token: string, method: string, body: unknown) {
 }
 
 const MAX_UPLOAD = 45 * 1024 * 1024 // Telegram bot upload limit is 50MB
+const MIN_SIZE: Record<DownloadKind, number> = { video: 50_000, audio: 10_000 }
+
+type FetchedFile =
+  | { state: 'ok'; blob: Blob }
+  | { state: 'too-large' }
+  | { state: 'unusable' }
 
 /** Cobalt tunnel URLs stream with no Content-Type/Length, so Telegram often
- * rejects them as a remote URL. Download here (capped) and upload the file. */
-async function fetchCapped(direct: string): Promise<Blob | null> {
+ * rejects them as a remote URL. Download here (capped) and upload the file.
+ * An empty or tiny body means the tunnel failed: report it as unusable so
+ * the caller resolves again instead of sending a dead direct link. */
+export async function fetchDownloadFile(direct: string, kind: DownloadKind): Promise<FetchedFile> {
   try {
-    const r = await fetch(direct, { headers: { 'User-Agent': 'Mozilla/5.0' } })
-    if (!r.ok || !r.body) return null
+    const r = await fetch(direct, {
+      headers: { 'User-Agent': BROWSER_HEADERS['User-Agent'] },
+      signal: AbortSignal.timeout(180_000),
+    })
+    if (!r.ok || !r.body) return { state: 'unusable' }
     const reader = r.body.getReader()
     const chunks: Uint8Array[] = []
     let total = 0
@@ -133,24 +189,25 @@ async function fetchCapped(direct: string): Promise<Blob | null> {
       total += value.byteLength
       if (total > MAX_UPLOAD) {
         await reader.cancel().catch(() => null)
-        return null
+        return { state: 'too-large' }
       }
       chunks.push(value)
     }
-    return new Blob(chunks as BlobPart[])
+    if (total < MIN_SIZE[kind]) return { state: 'unusable' }
+    return { state: 'ok', blob: new Blob(chunks as BlobPart[]) }
   } catch {
-    return null
+    return { state: 'unusable' }
   }
 }
 
-async function sendOne(token: string, chatId: number, url: string, kind: DownloadKind): Promise<void> {
-  const label = kind === 'audio' ? 'الصوت' : 'الفيديو'
-  try {
-    const direct = await resolveDownloadUrl(url, kind)
-    if (!direct) throw new Error('resolve failed')
-    const blob = await fetchCapped(direct)
-    let j: any = null
-    if (blob && blob.size > 0) {
+async function uploadToTelegram(
+  token: string,
+  chatId: number,
+  kind: DownloadKind,
+  blob: Blob,
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
       const form = new FormData()
       form.append('chat_id', String(chatId))
       if (kind === 'audio') {
@@ -162,30 +219,69 @@ async function sendOne(token: string, chatId: number, url: string, kind: Downloa
       }
       const sent = await fetch(
         `https://api.telegram.org/bot${token}/${kind === 'audio' ? 'sendAudio' : 'sendVideo'}`,
-        { method: 'POST', body: form },
+        { method: 'POST', body: form, signal: AbortSignal.timeout(180_000) },
       )
-      j = await sent.json().catch(() => null)
-    }
-    if (!j?.ok) {
-      // Telegram may reject remote URL (size/type): send direct link instead
-      await tg(token, 'sendMessage', {
-        chat_id: chatId,
-        text: `ما قدرتش أبعته ك${label === 'الصوت' ? 'صوت' : 'فيديو'} (ممكن حجمه كبير)، ده لينك تنزيل ${label} المباشر:\n${direct}`,
-      })
-    }
-  } catch {
-    await tg(token, 'sendMessage', {
-      chat_id: chatId,
-      text: `معلش يا بيشو، ما قدرتش أنزّل ${label} من اللينك ده. ممكن يكون خاص أو المنصة قافلة التنزيل. جرّب لينك تاني.`,
-    })
+      const j: any = await sent.json().catch(() => null)
+      if (j?.ok) return true
+    } catch {}
+    if (attempt === 0) await sleep(1_500)
   }
+  return false
 }
 
-async function downloadChoice(
+async function sendOne(
+  token: string,
+  chatId: number,
+  url: string,
+  kind: DownloadKind,
+  deadline: number,
+): Promise<void> {
+  const label = kind === 'audio' ? 'الصوت' : 'الفيديو'
+  let lastDirect: string | null = null
+  let tooLargeDirect: string | null = null
+  const attempts = resolveAttempts(url, kind)
+  for (let i = 0; i < attempts.length; i++) {
+    if (Date.now() > deadline) break
+    if (i > 0) await sleep(Math.min(1_000 * i, 5_000))
+    const direct = await attempts[i]()
+    if (!direct) continue
+    lastDirect = direct
+    const file = await fetchDownloadFile(direct, kind)
+    if (file.state === 'too-large') {
+      // A lower-quality attempt may still fit under Telegram's upload cap.
+      tooLargeDirect = direct
+      continue
+    }
+    if (file.state !== 'ok') continue // empty/failed tunnel: resolve again
+    if (await uploadToTelegram(token, chatId, kind, file.blob)) return
+    // Upload failed twice; a fresh resolve may give a working tunnel, but
+    // keep this direct link as the fallback if nothing better turns up.
+  }
+  const fallback = tooLargeDirect ?? lastDirect
+  if (fallback && tooLargeDirect) {
+    await tg(token, 'sendMessage', {
+      chat_id: chatId,
+      text: `ما قدرتش أبعته ك${label === 'الصوت' ? 'صوت' : 'فيديو'} (ممكن حجمه كبير)، ده لينك تنزيل ${label} المباشر:\n${fallback}`,
+    }).catch(() => null)
+    return
+  }
+  await tg(token, 'sendMessage', {
+    chat_id: chatId,
+    text: `معلش يا بيشو، ما قدرتش أنزّل ${label} من اللينك ده بعد كذا محاولة. ممكن يكون خاص أو المنصة قافلة التنزيل. جرّب تبعته تاني كمان شوية.`,
+  }).catch(() => null)
+}
+
+/**
+ * Runs a download to completion. This can take minutes with retries, so in
+ * production it runs from the Durable Object alarm, never inside the
+ * Telegram webhook request (Telegram closes that after about 60 seconds).
+ */
+export async function runDownloadChoice(
   token: string,
   chatId: number,
   url: string,
   choice: DownloadChoice,
+  deadline = Date.now() + 15 * 60_000,
 ): Promise<void> {
   const progress =
     choice === 'both'
@@ -193,9 +289,21 @@ async function downloadChoice(
       : choice === 'audio'
         ? 'بنزّل الصوت يا بيشو ⏳'
         : 'بنزّل الفيديو يا بيشو ⏳'
-  await tg(token, 'sendMessage', { chat_id: chatId, text: progress })
-  if (choice === 'both' || choice === 'video') await sendOne(token, chatId, url, 'video')
-  if (choice === 'both' || choice === 'audio') await sendOne(token, chatId, url, 'audio')
+  await tg(token, 'sendMessage', { chat_id: chatId, text: progress }).catch(() => null)
+  if (choice === 'both' || choice === 'video') await sendOne(token, chatId, url, 'video', deadline)
+  if (choice === 'both' || choice === 'audio') await sendOne(token, chatId, url, 'audio', deadline)
+}
+
+async function queueOrRun(
+  token: string,
+  job: DownloadJob,
+  enqueue?: DownloadEnqueue,
+): Promise<void> {
+  if (enqueue) {
+    await enqueue(job)
+    return
+  }
+  await runDownloadChoice(token, job.chatId, job.url, job.choice)
 }
 
 /** Returns true if handled (URL found), so caller can skip normal Muse delivery. */
@@ -203,6 +311,7 @@ export async function handleVideoDownload(
   token: string,
   chatId: number,
   text: string,
+  enqueue?: DownloadEnqueue,
 ): Promise<boolean> {
   const url = extractVideoUrl(text)
   if (!url) return false
@@ -225,7 +334,7 @@ export async function handleVideoDownload(
     })
     return true
   }
-  await downloadChoice(token, chatId, url, choice)
+  await queueOrRun(token, { chatId, url, choice }, enqueue)
   return true
 }
 
@@ -243,6 +352,7 @@ export type DownloadCallback = {
 export async function handleDownloadCallback(
   token: string,
   callback: DownloadCallback,
+  enqueue?: DownloadEnqueue,
 ): Promise<boolean> {
   const match = callback.data?.match(/^dl:(video|audio|both)$/)
   if (!match) return false
@@ -264,6 +374,6 @@ export async function handleDownloadCallback(
     })
     return true
   }
-  await downloadChoice(token, message.chat.id, url, choice)
+  await queueOrRun(token, { chatId: message.chat.id, url, choice }, enqueue)
   return true
 }

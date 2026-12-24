@@ -3,8 +3,14 @@ import { timingSafeEqual } from 'hono/utils/buffer'
 import { z } from 'zod'
 import { parseJson, type ProviderDelivery } from '../provider.ts'
 import { signedMediaUrl } from '../media.ts'
-import { handleDownloadCallback, handleVideoDownload } from '../video-download.ts'
-import type { WorkerEnv } from '../webhook.ts'
+import {
+  extractVideoUrl,
+  handleDownloadCallback,
+  handleVideoDownload,
+  parseDownloadChoice,
+  type DownloadJob,
+} from '../video-download.ts'
+import { inbox, type WorkerEnv } from '../webhook.ts'
 
 const updateSchema = z.looseObject({ update_id: z.number().int().nonnegative() })
 const messageTypes = ['message', 'edited_message', 'channel_post', 'edited_channel_post'] as const
@@ -106,7 +112,11 @@ export async function telegram(
     if (!callback.success) throw new HTTPException(400, { message: 'Invalid Telegram callback' })
     if (allowed.length && !allowed.includes(String(callback.data.from.id))) return { response }
     if (env.TELEGRAM_BOT_TOKEN) {
-      await handleDownloadCallback(env.TELEGRAM_BOT_TOKEN, callback.data)
+      // Queue the download in the Durable Object and answer Telegram now;
+      // the download itself can take minutes of retries.
+      const enqueue = (job: DownloadJob) =>
+        inbox(env).queueTelegramDownload({ id: `tg:${update.data.update_id}`, ...job })
+      await handleDownloadCallback(env.TELEGRAM_BOT_TOKEN, callback.data, enqueue)
     }
     return { response }
   }
@@ -118,7 +128,18 @@ export async function telegram(
     return { response }
   }
   const text = message.data.text ?? message.data.caption ?? ''
-  if (text && env.TELEGRAM_BOT_TOKEN && (await handleVideoDownload(env.TELEGRAM_BOT_TOKEN, message.data.chat.id, text))) {
+  if (text && env.TELEGRAM_BOT_TOKEN && extractVideoUrl(text)) {
+    const updateKey = `tg:${update.data.update_id}`
+    if (!parseDownloadChoice(text)) {
+      // A retried update must not send the choice buttons twice.
+      if (await inbox(env).telegramUpdateSeen(updateKey)) return { response }
+      await handleVideoDownload(env.TELEGRAM_BOT_TOKEN, message.data.chat.id, text)
+      await inbox(env).markTelegramUpdateSeen(updateKey)
+      return { response }
+    }
+    const enqueue = (job: DownloadJob) =>
+      inbox(env).queueTelegramDownload({ id: updateKey, ...job })
+    await handleVideoDownload(env.TELEGRAM_BOT_TOKEN, message.data.chat.id, text, enqueue)
     return { response }
   }
   let payload: Record<string, unknown> = message.data

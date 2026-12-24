@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { Response } from 'miniflare'
 import { startConfiguredWorker } from './worker.ts'
 
 const secret = 'telegram_test-secret'
@@ -55,4 +56,71 @@ test('a Telegram secret shared with a webhook or MCP role disables bearer-protec
       await worker.close()
     }
   }
+})
+
+test('a YouTube download runs in the background and a retried update does not repeat it', async (t) => {
+  const telegramMethods: string[] = []
+  let cobaltCalls = 0
+  const worker = await startConfiguredWorker(
+    async (req) => {
+      const url = new URL(req.url)
+      if (url.origin === 'https://api.cobalt.liubquanti.click') {
+        cobaltCalls += 1
+        assert.match(req.headers.get('user-agent') ?? '', /Mozilla/)
+        // Slow resolve: the webhook must not wait for this.
+        await new Promise((resolve) => setTimeout(resolve, 1_500))
+        return cobaltCalls === 1
+          ? Response.json({ status: 'error', error: { code: 'relay.all_instances_failed' } })
+          : Response.json({ status: 'tunnel', url: 'https://cdn.example/video.mp4' })
+      }
+      if (url.origin === 'https://cdn.example') {
+        return new Response(new Uint8Array(100_000).fill(7), {
+          headers: { 'Content-Type': 'video/mp4' },
+        })
+      }
+      if (url.origin === 'https://api.telegram.org') {
+        telegramMethods.push(url.pathname.split('/').pop() ?? '')
+        return Response.json({ ok: true, result: {} })
+      }
+      return new Response(null, { status: 503 })
+    },
+    {
+      TELEGRAM_WEBHOOK_SECRET: secret,
+      TELEGRAM_BOT_TOKEN: 'test-token',
+      TELEGRAM_ALLOWED_USER_ID: '42',
+      HOOK_TOKEN: '',
+    },
+  )
+  t.after(() => worker.close())
+  const body = {
+    update_id: 500,
+    message: {
+      message_id: 9,
+      chat: { id: 42 },
+      from: { id: 42 },
+      text: 'فيديو https://youtu.be/NGu8QgByXjo',
+    },
+  }
+  const post = () =>
+    fetch(new URL('/v1/hooks/telegram', worker.url), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Telegram-Bot-Api-Secret-Token': secret },
+      body: JSON.stringify(body),
+    })
+  const started = Date.now()
+  assert.equal((await post()).status, 200)
+  assert.ok(Date.now() - started < 1_500, 'webhook answered before the slow download finished')
+  assert.ok(!telegramMethods.includes('sendVideo'))
+
+  const deadline = Date.now() + 20_000
+  while (!telegramMethods.includes('sendVideo') && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  assert.ok(telegramMethods.includes('sendVideo'), 'background alarm delivered the video')
+  assert.ok(cobaltCalls >= 2, 'cobalt resolve was retried')
+
+  // Telegram retrying the same update must not download again.
+  assert.equal((await post()).status, 200)
+  await new Promise((resolve) => setTimeout(resolve, 1_000))
+  assert.equal(telegramMethods.filter((method) => method === 'sendVideo').length, 1)
 })

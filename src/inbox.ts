@@ -11,6 +11,7 @@ import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-ac
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
 import type { BatchResult, Claim, Outcome } from './delivery.ts'
+import { runDownloadChoice, type DownloadChoice } from './video-download.ts'
 
 export type MuseBindings = MuseDeviceBindings & {
   CIRCUIT_BREAKER?: string
@@ -20,6 +21,18 @@ export type MuseBindings = MuseDeviceBindings & {
   BLUESKY_DID?: string
   BLUESKY_IDENTIFIER?: string
   BLUESKY_APP_PASSWORD?: string
+  TELEGRAM_BOT_TOKEN?: string
+}
+
+type TelegramDownloadJob = {
+  id: string
+  chatId: number
+  url: string
+  choice: DownloadChoice
+  createdAt: number
+  state: 'queued' | 'running'
+  starts: number
+  startedAt?: number
 }
 
 export class Inbox extends DurableObject<MuseBindings> {
@@ -81,11 +94,20 @@ export class Inbox extends DurableObject<MuseBindings> {
         return
       }
       if (this.queue.invalidBreaker) {
-        if ((await ctx.storage.getAlarm()) !== null) await ctx.storage.deleteAlarm()
+        // Delivery is disabled, but queued Telegram downloads still need waking.
+        const downloadWake = this.nextDownloadAt()
+        if (downloadWake === null) {
+          if ((await ctx.storage.getAlarm()) !== null) await ctx.storage.deleteAlarm()
+        } else if ((await ctx.storage.getAlarm()) === null) {
+          await ctx.storage.setAlarm(downloadWake)
+        }
         return
       }
-      const next = this.nextDeliveryAt()
-      if (next !== null && (await ctx.storage.getAlarm()) === null) await ctx.storage.setAlarm(next)
+      const wakes = [this.nextDeliveryAt(), this.nextDownloadAt()].filter(
+        (wake): wake is number => wake !== null,
+      )
+      if (wakes.length && (await ctx.storage.getAlarm()) === null)
+        await ctx.storage.setAlarm(Math.min(...wakes))
     })
   }
 
@@ -201,7 +223,9 @@ export class Inbox extends DurableObject<MuseBindings> {
         this.ctx.storage.kv.delete(`rejected:${previousPairing}`)
         this.ctx.storage.kv.delete(`lease-retry:${previousPairing}`)
       }
-      if ((await this.ctx.storage.getAlarm()) !== null) await this.ctx.storage.deleteAlarm()
+      // Queued Telegram downloads survive a pairing reset.
+      if (this.nextDownloadAt() === null && (await this.ctx.storage.getAlarm()) !== null)
+        await this.ctx.storage.deleteAlarm()
       return 'reset' as const
     }))
     this.browserUpdates = run.then(() => {}, () => {})
@@ -456,40 +480,137 @@ export class Inbox extends DurableObject<MuseBindings> {
     await this.ctx.storage.put('bluesky-posts', checkpoint)
   }
 
+  private downloadJobs(): TelegramDownloadJob[] {
+    return this.ctx.storage.kv.get<TelegramDownloadJob[]>('tg-download-jobs') ?? []
+  }
+
+  private saveDownloadJobs(jobs: TelegramDownloadJob[]) {
+    if (jobs.length) this.ctx.storage.kv.put('tg-download-jobs', jobs)
+    else this.ctx.storage.kv.delete('tg-download-jobs')
+  }
+
+  private seenTelegramUpdates(): Record<string, number> {
+    const seen = this.ctx.storage.kv.get<Record<string, number>>('tg-download-seen') ?? {}
+    const cutoff = Date.now() - 24 * 60 * 60_000
+    return Object.fromEntries(Object.entries(seen).filter(([, at]) => at > cutoff).slice(-200))
+  }
+
+  telegramUpdateSeen(id: string) {
+    return id in this.seenTelegramUpdates()
+  }
+
+  markTelegramUpdateSeen(id: string) {
+    const seen = this.seenTelegramUpdates()
+    seen[id] = Date.now()
+    this.ctx.storage.kv.put('tg-download-seen', seen)
+  }
+
+  /**
+   * Queues a Telegram video/audio download for the alarm handler. The
+   * webhook request itself must return immediately: Telegram closes it
+   * after about 60 seconds, while a flaky download can take minutes.
+   * The job id is the Telegram update id, so a retried update never
+   * downloads twice.
+   */
+  async queueTelegramDownload(job: Omit<TelegramDownloadJob, 'createdAt' | 'state' | 'starts'>) {
+    const jobs = this.downloadJobs()
+    if (jobs.some((queued) => queued.id === job.id) || this.telegramUpdateSeen(job.id))
+      return { duplicate: true }
+    jobs.push({ ...job, createdAt: Date.now(), state: 'queued', starts: 0 })
+    this.saveDownloadJobs(jobs)
+    this.markTelegramUpdateSeen(job.id)
+    const wake = Date.now() + 500
+    const alarm = await this.ctx.storage.getAlarm()
+    if (alarm === null || wake < alarm) await this.ctx.storage.setAlarm(wake)
+    return { duplicate: false }
+  }
+
+  private nextDownloadAt(): number | null {
+    const jobs = this.downloadJobs()
+    if (!jobs.length) return null
+    if (jobs.some((job) => job.state === 'queued')) return Date.now()
+    // Only a running job remains: wake to recover it if this isolate died.
+    return Math.min(...jobs.map((job) => (job.startedAt ?? job.createdAt) + 120_000))
+  }
+
+  private async processTelegramDownloads() {
+    const token = this.env.TELEGRAM_BOT_TOKEN
+    for (;;) {
+      const jobs = this.downloadJobs()
+      const job = jobs[0]
+      if (!job) return
+      if (!token || job.starts >= 2) {
+        // No way to deliver, or already recovered once after a crash.
+        this.saveDownloadJobs(jobs.slice(1))
+        continue
+      }
+      job.state = 'running'
+      job.starts += 1
+      job.startedAt = Date.now()
+      this.saveDownloadJobs(jobs)
+      const started = Date.now()
+      try {
+        const deadline = Math.max(job.createdAt + 15 * 60_000, Date.now() + 3 * 60_000)
+        await runDownloadChoice(token, job.chatId, job.url, job.choice, deadline)
+        console.log('mk-download-done', job.choice, 'ms', Date.now() - started)
+      } catch (error) {
+        console.log(
+          'mk-download-error',
+          error instanceof Error ? error.message : String(error),
+          'ms',
+          Date.now() - started,
+        )
+      }
+      this.saveDownloadJobs(this.downloadJobs().filter((queued) => queued.id !== job.id))
+    }
+  }
+
+  private async scheduleWake() {
+    const wakes = [this.nextDeliveryAt(), this.nextDownloadAt()].filter(
+      (wake): wake is number => wake !== null,
+    )
+    if (!wakes.length) await this.ctx.storage.deleteAlarm()
+    else await this.ctx.storage.setAlarm(Math.min(...wakes))
+  }
+
   async alarm() {
-    if (!this.credentialStorageReady) return
     const storage = this.ctx.storage
-    const next = this.nextDeliveryAt()
-    if (next === null) return
-    if (next > Date.now()) {
-      await storage.setAlarm(next)
+    const deliveryAt = this.credentialStorageReady ? this.nextDeliveryAt() : null
+    const deliveryDue = deliveryAt !== null && deliveryAt <= Date.now()
+    const downloadDue = this.downloadJobs().length > 0
+    if (!deliveryDue && !downloadDue) {
+      await this.scheduleWake()
       return
     }
 
     const alarmStart = Date.now()
-    // Recover a claimed delivery even if the isolate stops before recording the result.
+    // Recover claimed work even if the isolate stops before recording the result.
     await storage.setAlarm(Date.now() + 120_000)
     try {
-      const device = this.device
-      if (device) {
-        const queue = this.queue
-        const leases = await this.resolveLeases(device)
-        if (queue !== this.queue) return
-        // Claim after discovery so a source paused while fetching leases stays suppressed.
-        const event = this.queue.claim(leases.map((lease) => lease.vmId))
-        if (event) {
-          const vm = leases.find((lease) => lease.vmId === event.vmId)!
-          await this.deliver(device, vm, event)
+      if (deliveryDue) {
+        try {
+          const device = this.device
+          if (device) {
+            const queue = this.queue
+            const leases = await this.resolveLeases(device)
+            if (queue === this.queue) {
+              // Claim after discovery so a source paused while fetching leases stays suppressed.
+              const event = this.queue.claim(leases.map((lease) => lease.vmId))
+              if (event) {
+                const vm = leases.find((lease) => lease.vmId === event.vmId)!
+                await this.deliver(device, vm, event)
+              }
+            }
+          }
+        } catch (error) {
+          console.log('mk-alarm-error', error instanceof Error ? error.message : String(error), 'ms', Date.now() - alarmStart)
+          console.warn('Muse delivery could not complete. Check the device credentials and VM lease.')
         }
       }
-    } catch (error) {
-      console.log('mk-alarm-error', error instanceof Error ? error.message : String(error), 'ms', Date.now() - alarmStart)
-      console.warn('Muse delivery could not complete. Check the device credentials and VM lease.')
+      if (downloadDue) await this.processTelegramDownloads()
     } finally {
       console.log('mk-alarm-done', 'ms', Date.now() - alarmStart)
-      const wake = this.nextDeliveryAt()
-      if (wake === null) await storage.deleteAlarm()
-      else await storage.setAlarm(wake)
+      await this.scheduleWake()
     }
   }
 

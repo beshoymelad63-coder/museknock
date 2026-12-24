@@ -2,10 +2,13 @@
 // Ordered by verified YouTube success (2026-12-24): liubquanti relays to
 // working instances and returned tunnel URLs for public videos; the rest
 // mostly demand auth or YouTube login, kept as last-resort fallbacks.
+// Verified from inside the Worker 2026-12-24: cjs.nz returns a tunnel for
+// YouTube, while liubquanti answers 429 too_many_requests to Worker egress
+// (it works from other networks). Order matters: working instance first.
 const COBALT = [
+  'https://cobaltapi.cjs.nz',
   'https://api.cobalt.liubquanti.click',
   'https://rue-cobalt.xenon.zone',
-  'https://cobaltapi.cjs.nz',
   'https://cobaltapi.kittycat.boo',
   'https://cobaltapi.squair.xyz',
 ]
@@ -143,8 +146,10 @@ function resolveAttempts(url: string, kind: DownloadKind): Array<() => Promise<s
             { url, videoQuality: '720' },
             { url, videoQuality: '480' },
           ]
-  for (const body of bodies) attempts.push(() => cobaltOnce(COBALT[0], body, kind))
-  for (const base of COBALT.slice(1)) attempts.push(() => cobaltOnce(base, bodies[0], kind))
+  // Round-robin the two instances that can serve YouTube so a rate limit
+  // on one does not burn every attempt, then the rest as last resort.
+  bodies.forEach((body, i) => attempts.push(() => cobaltOnce(COBALT[i % 2], body, kind)))
+  for (const base of COBALT.slice(2)) attempts.push(() => cobaltOnce(base, bodies[0], kind))
   return attempts
 }
 
@@ -246,7 +251,7 @@ async function sendOne(
   const attempts = resolveAttempts(url, kind)
   for (let i = 0; i < attempts.length; i++) {
     if (Date.now() > deadline) break
-    if (i > 0) await sleep(Math.min(1_000 * i, 5_000))
+    if (i > 0) await sleep(Math.min(10_000 * i, 45_000)) // rate limits need real backoff
     const direct = await attempts[i]()
     if (!direct) continue
     lastDirect = direct

@@ -1,7 +1,7 @@
 import type { BrowserSetupIssue, BrowserSetupSession } from './browser-setup.ts'
 
 export type BrowserSetupView = Pick<BrowserSetupSession,
-  'stage' | 'error' | 'notice' | 'passwordAvailable' | 'methods' | 'selectedMethod' | 'nodeId' | 'expiresAt'>
+  'stage' | 'error' | 'notice' | 'passwordAvailable' | 'otpAvailable' | 'methods' | 'selectedMethod' | 'nodeId' | 'expiresAt'>
 export type SetupLanguage = 'en' | 'ja' | 'zh-CN'
 
 const copy = {
@@ -140,13 +140,15 @@ export function browserSetupPage(view: BrowserSetupView, initial = false, lang: 
   if (view.stage === 'contact') {
     content = `<form method="post" action="${target}"><label for="contact">${t.contactLabel}<input id="contact" name="contact" autocomplete="username" required maxlength="256"></label><label for="region">${t.regionLabel}<input id="region" name="region" value="JP" maxlength="2" pattern="[A-Za-z]{2}" autocapitalize="characters"></label><button type="submit">${t.contactButton}</button></form>`
   } else if (view.stage === 'otp' || view.stage === 'password') {
-    if (view.stage === 'otp') content += `<form method="post" action="${target}"><input type="hidden" name="action" value="otp"><label for="otp">${t.codeLabel}<input id="otp" name="code" inputmode="numeric" autocomplete="one-time-code" required maxlength="32"></label><button type="submit">${t.codeButton}</button></form>`
+    if (view.stage === 'otp' || view.otpAvailable) content += `<form method="post" action="${target}"><input type="hidden" name="action" value="otp"><label for="otp">${t.codeLabel}<input id="otp" name="code" inputmode="numeric" autocomplete="one-time-code" required maxlength="32"></label><button type="submit">${t.codeButton}</button></form>`
     if (view.passwordAvailable) content += `<form method="post" action="${target}"><input type="hidden" name="action" value="password"><label for="password">${t.passwordLabel}<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024"></label><button type="submit">${t.passwordButton}</button></form>`
   } else if (view.stage === 'two_factor') {
     const method = view.methods?.find(item => item.id === view.selectedMethod) ?? view.methods?.[0]
     const sms = method?.type.toUpperCase() === 'SMS'
     content = `<p class="hint">${sms ? t.smsHint : t.twoFactorHint}</p><form method="post" action="${target}"><input type="hidden" name="action" value="two_factor"><label for="two-factor">${t.codeLabel}<input id="two-factor" name="code" inputmode="numeric" autocomplete="one-time-code" required maxlength="32"></label><button type="submit">${t.twoFactorButton}</button></form>`
     if (sms) content += `<form method="post" action="${target}"><input type="hidden" name="action" value="send_code"><button type="submit">${t.resend}</button></form>`
+    for (const item of view.methods ?? []) if (item.id !== method?.id)
+      content += `<form method="post" action="${target}"><input type="hidden" name="action" value="select_method"><input type="hidden" name="code" value="${escape(item.id)}"><button type="submit">${escape(item.type)}</button></form>`
   } else if (view.stage === 'done') {
     const notice = view.notice === 'delivery_pending' ? t.pending : view.notice === 'chat_registration_failed' ? t.chatFailed : view.notice === 'delivery_failed' ? t.deliveryFailed : t.manualChat
     content = `<div class="result"><p>${t.doneHint}</p><p>${notice}</p></div>`

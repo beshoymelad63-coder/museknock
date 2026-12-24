@@ -24,6 +24,7 @@ export type BrowserSetupSession = {
   methods?: { id: string; type: string }[]
   selectedMethod?: string
   passwordAvailable?: boolean
+  otpAvailable?: boolean
   stage: 'contact' | 'otp' | 'password' | 'two_factor' | 'done' | 'error'
   error?: BrowserSetupIssue
 }
@@ -155,7 +156,7 @@ async function acceptCredentials(session: BrowserSetupSession, data: Json, sdkTo
     }) : []
     if (!methods.length) throw new Error('Unsupported two-factor challenge')
     session.methods = methods
-    session.selectedMethod = (methods.find(method => method.type.toUpperCase() === 'SMS') ?? methods[0]).id
+    session.selectedMethod = (methods.find(method => method.type.toUpperCase() !== 'SMS') ?? methods[0]).id
     session.stage = 'two_factor'
     if (methods.some(method => method.id === session.selectedMethod && method.type.toUpperCase() === 'SMS'))
       await postWeb(session, '/api/auth/native/two-factor-send-code', { method_id: session.selectedMethod }, request)
@@ -195,6 +196,7 @@ export async function beginWebLogin(session: BrowserSetupSession, contact: strin
   const fields: Json = { contact_point: contact }
   if (region) fields.region = region.toUpperCase()
   const sent = await postWeb(session, '/api/auth/native/send-otp', fields, request)
+  if (sent.registration_state === 'otp_sent') session.otpAvailable = true
   if (sent.registration_state === 'password_required' ||
       (sent.registration_state === 'otp_sent' && sent.password_login_available !== false)) {
     session.passwordAvailable = true
@@ -218,13 +220,20 @@ export async function advanceWebLogin(session: BrowserSetupSession, action: stri
       password, remember_device: false, supports_muse_link_transparency: true,
       security_key_related_origins: true,
     }, request)
-  } else if (action === 'otp' && session.stage === 'otp') {
+  } else if (action === 'otp' && session.otpAvailable && (session.stage === 'otp' || session.stage === 'password')) {
     response = await postWeb(session, '/api/auth/native/confirm-otp', { otp_code: value, return_to: '/' }, request)
   } else if (action === 'two_factor' && session.stage === 'two_factor' && session.selectedMethod) {
     response = await postWeb(session, '/api/auth/native/two-factor', {
       code: value, method_id: session.selectedMethod, remember_device: false,
       security_key_related_origins: true,
     }, request)
+  } else if (action === 'select_method' && session.stage === 'two_factor' &&
+      session.methods?.some(method => method.id === value)) {
+    session.selectedMethod = value
+    if (session.methods.some(method => method.id === value && method.type.toUpperCase() === 'SMS'))
+      await postWeb(session, '/api/auth/native/two-factor-send-code', { method_id: value }, request)
+    session.error = undefined
+    return { session }
   } else if (action === 'send_code' && session.stage === 'two_factor' && session.selectedMethod &&
       session.methods?.some(method => method.id === session.selectedMethod && method.type.toUpperCase() === 'SMS')) {
     await postWeb(session, '/api/auth/native/two-factor-send-code', { method_id: session.selectedMethod }, request)

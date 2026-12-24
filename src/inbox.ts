@@ -11,7 +11,7 @@ import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-ac
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
 import { DeliveryQueue, type HookEvent } from './store.ts'
 import type { BatchResult, Claim, Outcome } from './delivery.ts'
-import { runDownloadChoice, type DownloadChoice } from './video-download.ts'
+import { resolveLog, runDownloadChoice, type DownloadChoice } from './video-download.ts'
 
 export type MuseBindings = MuseDeviceBindings & {
   CIRCUIT_BREAKER?: string
@@ -566,10 +566,11 @@ export class Inbox extends DurableObject<MuseBindings> {
       const started = Date.now()
       try {
         const deadline = Math.max(job.createdAt + 15 * 60_000, Date.now() + 3 * 60_000)
+        resolveLog.length = 0
         const ok = await runDownloadChoice(token, job.chatId, job.url, job.choice, deadline)
         this.ctx.storage.kv.put('tg-download-last', {
           id: job.id, url: job.url, choice: job.choice, ok,
-          ms: Date.now() - started, at: new Date().toISOString(),
+          ms: Date.now() - started, at: new Date().toISOString(), log: resolveLog.slice(-30),
         })
         console.log('mk-download-done', job.choice, ok, 'ms', Date.now() - started)
       } catch (error) {

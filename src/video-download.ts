@@ -81,6 +81,7 @@ async function resolveTikTok(url: string, kind: DownloadKind): Promise<string | 
   }
 }
 
+export const resolveLog: string[] = []
 async function cobaltOnce(base: string, body: unknown, kind: DownloadKind): Promise<string | null> {
   try {
     const r = await fetch(`${base}/`, {
@@ -90,6 +91,7 @@ async function cobaltOnce(base: string, body: unknown, kind: DownloadKind): Prom
       signal: AbortSignal.timeout(45_000),
     })
     const j: any = await r.json().catch(() => null)
+    resolveLog.push(`${base} http=${r.status} status=${j?.status ?? '-'} err=${j?.error?.code ?? '-'}`)
     if ((j?.status === 'redirect' || j?.status === 'tunnel') && j.url) return j.url
     if (j?.status === 'picker' && j.picker?.length) {
       const picked =
@@ -97,7 +99,9 @@ async function cobaltOnce(base: string, body: unknown, kind: DownloadKind): Prom
         (kind === 'video' ? j.picker[0] : null)
       if (picked?.url) return picked.url
     }
-  } catch {}
+  } catch (e) {
+    resolveLog.push(`${base} throw=${e instanceof Error ? e.message : String(e)}`)
+  }
   return null
 }
 
@@ -188,6 +192,7 @@ export async function fetchDownloadFile(direct: string, kind: DownloadKind): Pro
       headers: { 'User-Agent': BROWSER_HEADERS['User-Agent'] },
       signal: AbortSignal.timeout(180_000),
     })
+    resolveLog.push(`fetch http=${r.status} type=${r.headers.get('content-type')}`)
     if (!r.ok || !r.body) return { state: 'unusable' }
     const reader = r.body.getReader()
     const chunks: Uint8Array[] = []
@@ -202,9 +207,11 @@ export async function fetchDownloadFile(direct: string, kind: DownloadKind): Pro
       }
       chunks.push(value)
     }
+    resolveLog.push(`fetch bytes=${total}`)
     if (total < MIN_SIZE[kind]) return { state: 'unusable' }
     return { state: 'ok', blob: new Blob(chunks as BlobPart[]) }
-  } catch {
+  } catch (e) {
+    resolveLog.push(`fetch throw=${e instanceof Error ? e.message : String(e)}`)
     return { state: 'unusable' }
   }
 }
@@ -231,6 +238,7 @@ async function uploadToTelegram(
         { method: 'POST', body: form, signal: AbortSignal.timeout(180_000) },
       )
       const j: any = await sent.json().catch(() => null)
+      resolveLog.push(`upload http=${sent.status} ok=${Boolean(j?.ok)} err=${j?.description ?? '-'}`)
       if (j?.ok) return true
     } catch {}
     if (attempt === 0) await sleep(1_500)

@@ -1,4 +1,4 @@
-// Video link downloader for Telegram: TikTok via tikwm, others via cobalt community instances.
+// Video/audio link downloader for Telegram: TikTok via tikwm, others via cobalt community instances.
 const COBALT = [
   'https://cobaltapi.kittycat.boo',
   'https://api.cobalt.liubquanti.click',
@@ -7,6 +7,9 @@ const COBALT = [
   'https://cobaltapi.cjs.nz',
 ]
 
+export type DownloadKind = 'video' | 'audio'
+export type DownloadChoice = DownloadKind | 'both'
+
 export function extractVideoUrl(text: string): string | null {
   const m = text.match(/https?:\/\/[^\s]+/i)
   if (!m) return null
@@ -14,33 +17,67 @@ export function extractVideoUrl(text: string): string | null {
   return /(tiktok\.com|youtube\.com|youtu\.be|facebook\.com|fb\.watch|instagram\.com)/i.test(url) ? url : null
 }
 
-async function resolveTikTok(url: string): Promise<string | null> {
+/** What Beshoy asked for in the same message as the link, if anything. */
+export function parseDownloadChoice(text: string): DownloadChoice | null {
+  const withoutUrl = text.replace(/https?:\/\/[^\s]+/gi, ' ')
+  const audio = /صوت|audio|mp3/i.test(withoutUrl)
+  const video = /فيديو|video/i.test(withoutUrl)
+  if (/الاتنين|الاثنين|both/i.test(withoutUrl) || (audio && video)) return 'both'
+  if (audio) return 'audio'
+  if (video) return 'video'
+  return null
+}
+
+function absoluteTikwm(value: unknown): string | null {
+  if (typeof value !== 'string' || !value) return null
+  return value.startsWith('http') ? value : `https://www.tikwm.com${value}`
+}
+
+async function resolveTikTok(url: string, kind: DownloadKind): Promise<string | null> {
   const r = await fetch(`https://www.tikwm.com/api/?url=${encodeURIComponent(url)}`, {
     headers: { 'User-Agent': 'Mozilla/5.0' },
   })
   const j: any = await r.json().catch(() => null)
-  const play = j?.data?.hdplay || j?.data?.play
-  if (!play) return null
-  return play.startsWith('http') ? play : `https://www.tikwm.com${play}`
+  if (kind === 'audio') {
+    return (
+      absoluteTikwm(j?.data?.music) ||
+      absoluteTikwm(j?.data?.music_info?.play) ||
+      absoluteTikwm(j?.data?.music_info?.play_url) ||
+      absoluteTikwm(j?.data?.audio)
+    )
+  }
+  return absoluteTikwm(j?.data?.hdplay) || absoluteTikwm(j?.data?.play)
 }
 
-async function resolveCobalt(url: string): Promise<string | null> {
+async function resolveCobalt(url: string, kind: DownloadKind): Promise<string | null> {
+  const body =
+    kind === 'audio'
+      ? { url, downloadMode: 'audio', audioFormat: 'mp3' }
+      : { url, videoQuality: '720' }
   for (const base of COBALT) {
     try {
       const r = await fetch(`${base}/`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ url, videoQuality: '720' }),
+        body: JSON.stringify(body),
       })
       const j: any = await r.json().catch(() => null)
-      if (j?.status === 'redirect' || j?.status === 'tunnel') return j.url
+      if ((j?.status === 'redirect' || j?.status === 'tunnel') && j.url) return j.url
       if (j?.status === 'picker' && j.picker?.length) {
-        const v = j.picker.find((p: any) => p.type === 'video') || j.picker[0]
-        if (v?.url) return v.url
+        const picked =
+          j.picker.find((p: any) => p.type === kind) ||
+          (kind === 'video' ? j.picker[0] : null)
+        if (picked?.url) return picked.url
       }
     } catch {}
   }
   return null
+}
+
+export async function resolveDownloadUrl(url: string, kind: DownloadKind): Promise<string | null> {
+  return /tiktok\.com/i.test(url)
+    ? (await resolveTikTok(url, kind)) || (await resolveCobalt(url, kind))
+    : resolveCobalt(url, kind)
 }
 
 async function tg(token: string, method: string, body: unknown) {
@@ -51,6 +88,48 @@ async function tg(token: string, method: string, body: unknown) {
   })
 }
 
+async function sendOne(token: string, chatId: number, url: string, kind: DownloadKind): Promise<void> {
+  const label = kind === 'audio' ? 'الصوت' : 'الفيديو'
+  try {
+    const direct = await resolveDownloadUrl(url, kind)
+    if (!direct) throw new Error('resolve failed')
+    const sent =
+      kind === 'audio'
+        ? await tg(token, 'sendAudio', { chat_id: chatId, audio: direct, caption: 'الصوت يا بيشو 🎵' })
+        : await tg(token, 'sendVideo', { chat_id: chatId, video: direct, supports_streaming: true })
+    const j: any = await sent.json().catch(() => null)
+    if (!j?.ok) {
+      // Telegram may reject remote URL (size/type): send direct link instead
+      await tg(token, 'sendMessage', {
+        chat_id: chatId,
+        text: `ما قدرتش أبعته ك${label === 'الصوت' ? 'صوت' : 'فيديو'} (ممكن حجمه كبير)، ده لينك تنزيل ${label} المباشر:\n${direct}`,
+      })
+    }
+  } catch {
+    await tg(token, 'sendMessage', {
+      chat_id: chatId,
+      text: `معلش يا بيشو، ما قدرتش أنزّل ${label} من اللينك ده. ممكن يكون خاص أو المنصة قافلة التنزيل. جرّب لينك تاني.`,
+    })
+  }
+}
+
+async function downloadChoice(
+  token: string,
+  chatId: number,
+  url: string,
+  choice: DownloadChoice,
+): Promise<void> {
+  const progress =
+    choice === 'both'
+      ? 'بنزّل الفيديو والصوت يا بيشو ⏳'
+      : choice === 'audio'
+        ? 'بنزّل الصوت يا بيشو ⏳'
+        : 'بنزّل الفيديو يا بيشو ⏳'
+  await tg(token, 'sendMessage', { chat_id: chatId, text: progress })
+  if (choice === 'both' || choice === 'video') await sendOne(token, chatId, url, 'video')
+  if (choice === 'both' || choice === 'audio') await sendOne(token, chatId, url, 'audio')
+}
+
 /** Returns true if handled (URL found), so caller can skip normal Muse delivery. */
 export async function handleVideoDownload(
   token: string,
@@ -59,26 +138,64 @@ export async function handleVideoDownload(
 ): Promise<boolean> {
   const url = extractVideoUrl(text)
   if (!url) return false
-  await tg(token, 'sendMessage', { chat_id: chatId, text: 'بنزّل الفيديو يا بيشو ⏳' })
-  try {
-    const direct = /tiktok\.com/i.test(url)
-      ? (await resolveTikTok(url)) || (await resolveCobalt(url))
-      : await resolveCobalt(url)
-    if (!direct) throw new Error('resolve failed')
-    const sent = await tg(token, 'sendVideo', { chat_id: chatId, video: direct, supports_streaming: true })
-    const j: any = await sent.json().catch(() => null)
-    if (!j?.ok) {
-      // Telegram may reject remote URL (size/type): send direct link instead
-      await tg(token, 'sendMessage', {
-        chat_id: chatId,
-        text: `ما قدرتش أبعته كفيديو (ممكن حجمه كبير)، ده لينك التنزيل المباشر:\n${direct}`,
-      })
-    }
-  } catch {
+  const choice = parseDownloadChoice(text)
+  if (!choice) {
+    // Stateless: the link rides in the button message text and is read back
+    // from callback_query.message.text when a button is tapped.
     await tg(token, 'sendMessage', {
       chat_id: chatId,
-      text: 'معلش يا بيشو، ما قدرتش أنزّل الفيديو ده. ممكن يكون خاص أو المنصة قافلة التنزيل. جرّب لينك تاني.',
+      text: `عايزه إيه يا بيشو؟\n${url}`,
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: '🎬 فيديو بس', callback_data: 'dl:video' },
+            { text: '🎵 صوت بس', callback_data: 'dl:audio' },
+          ],
+          [{ text: 'الاتنين', callback_data: 'dl:both' }],
+        ],
+      },
     })
+    return true
   }
+  await downloadChoice(token, chatId, url, choice)
+  return true
+}
+
+export type DownloadCallback = {
+  id: string
+  data?: string
+  message?: {
+    message_id: number
+    chat: { id: number }
+    text?: string
+  }
+}
+
+/** Returns true if this was a download-choice button tap. */
+export async function handleDownloadCallback(
+  token: string,
+  callback: DownloadCallback,
+): Promise<boolean> {
+  const match = callback.data?.match(/^dl:(video|audio|both)$/)
+  if (!match) return false
+  const choice = match[1] as DownloadChoice
+  await tg(token, 'answerCallbackQuery', { callback_query_id: callback.id })
+  const message = callback.message
+  if (!message) return true
+  // Remove the buttons so the same choice cannot be tapped twice.
+  await tg(token, 'editMessageReplyMarkup', {
+    chat_id: message.chat.id,
+    message_id: message.message_id,
+    reply_markup: { inline_keyboard: [] },
+  }).catch(() => null)
+  const url = message.text ? extractVideoUrl(message.text) : null
+  if (!url) {
+    await tg(token, 'sendMessage', {
+      chat_id: message.chat.id,
+      text: 'معلش يا بيشو، اللينك ده ما بقاش موجود عندي. ابعته تاني وأنا أنزّلهولك.',
+    })
+    return true
+  }
+  await downloadChoice(token, message.chat.id, url, choice)
   return true
 }

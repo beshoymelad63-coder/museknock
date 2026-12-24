@@ -68,7 +68,7 @@ export async function mediaHandler(c: Context<WorkerEnv>): Promise<Response> {
     'content-type': type,
     'cache-control': 'private, max-age=600',
   }
-  const length = infoBody.result.file_size ?? file.headers.get('content-length')
+  const length = infoBody.result?.file_size ?? file.headers.get('content-length')
   if (length) headers['content-length'] = String(length)
   return new Response(file.body, { status: 200, headers })
 }

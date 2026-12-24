@@ -3,7 +3,7 @@ import { timingSafeEqual } from 'hono/utils/buffer'
 import { z } from 'zod'
 import { parseJson, type ProviderDelivery } from '../provider.ts'
 import { signedMediaUrl } from '../media.ts'
-import { handleVideoDownload } from '../video-download.ts'
+import { handleDownloadCallback, handleVideoDownload } from '../video-download.ts'
 import type { WorkerEnv } from '../webhook.ts'
 
 const updateSchema = z.looseObject({ update_id: z.number().int().nonnegative() })
@@ -81,15 +81,39 @@ export async function telegram(
   if (!token || !(await timingSafeEqual(token, secret))) throw new HTTPException(401)
   const update = updateSchema.safeParse(parseJson(await request.arrayBuffer()))
   if (!update.success) throw new HTTPException(400, { message: 'Invalid Telegram update' })
-  const type = messageTypes.find((name) => name in update.data)
   const response = new Response(null)
-  if (!type) return { response }
-  const message = messageSchema.safeParse(update.data[type])
-  if (!message.success) throw new HTTPException(400, { message: 'Invalid Telegram message' })
   const allowed = (env.TELEGRAM_ALLOWED_USER_ID ?? '')
     .split(',')
     .map((id) => id.trim())
     .filter(Boolean)
+  if ('callback_query' in update.data) {
+    const callback = z
+      .object({
+        id: z.string(),
+        from: z.object({ id: z.number().int() }),
+        data: z.string().optional(),
+        message: z
+          .object({
+            message_id: z.number().int(),
+            chat: z.object({ id: z.number().int() }),
+            text: z.string().optional(),
+          })
+          .loose()
+          .optional(),
+      })
+      .loose()
+      .safeParse(update.data.callback_query)
+    if (!callback.success) throw new HTTPException(400, { message: 'Invalid Telegram callback' })
+    if (allowed.length && !allowed.includes(String(callback.data.from.id))) return { response }
+    if (env.TELEGRAM_BOT_TOKEN) {
+      await handleDownloadCallback(env.TELEGRAM_BOT_TOKEN, callback.data)
+    }
+    return { response }
+  }
+  const type = messageTypes.find((name) => name in update.data)
+  if (!type) return { response }
+  const message = messageSchema.safeParse(update.data[type])
+  if (!message.success) throw new HTTPException(400, { message: 'Invalid Telegram message' })
   if (allowed.length && !allowed.includes(String(message.data.from?.id ?? message.data.chat.id))) {
     return { response }
   }

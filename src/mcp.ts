@@ -286,7 +286,17 @@ export async function handleMcp(
         const response = await fetch(`https://api.telegram.org/bot${token}/setWebhook`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ url: webhookUrl, secret_token: secret }),
+          body: JSON.stringify({
+            url: webhookUrl,
+            secret_token: secret,
+            allowed_updates: [
+              'message',
+              'edited_message',
+              'channel_post',
+              'edited_channel_post',
+              'callback_query',
+            ],
+          }),
         })
         const body = (await response.json().catch(() => null)) as
           | { ok?: boolean; description?: string }

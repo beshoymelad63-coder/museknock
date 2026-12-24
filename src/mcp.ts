@@ -384,6 +384,38 @@ export async function handleMcp(
     },
   )
 
+  server.registerTool(
+    'telegram_resolve_test',
+    {
+      description: 'One cobalt resolve call from inside the Worker for a URL; returns HTTP status and cobalt status/error code only, never the download URL.',
+      inputSchema: { url: z.string().url(), base: z.string().url().default('https://api.cobalt.liubquanti.click') },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    async ({ url, base }) => {
+      try {
+        const r = await fetch(`${base.replace(/\/+$/, '')}/`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json', Accept: 'application/json',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          },
+          body: JSON.stringify({ url, videoQuality: '480' }),
+          signal: AbortSignal.timeout(45_000),
+        })
+        const text = await r.text()
+        let j: any = null
+        try { j = JSON.parse(text) } catch {}
+        return result({
+          http: r.status, status: j?.status ?? null,
+          error: j?.error?.code ?? null, hasUrl: Boolean(j?.url),
+          bodyStart: j ? null : text.slice(0, 160),
+        })
+      } catch (e) {
+        return result({ http: null, error: e instanceof Error ? e.message : String(e) })
+      }
+    },
+  )
+
   const transport = new WebStandardStreamableHTTPServerTransport({
     enableJsonResponse: true,
     maxRequestBodySize: 32 * 1024,

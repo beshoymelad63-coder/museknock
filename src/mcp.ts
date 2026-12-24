@@ -225,11 +225,12 @@ export async function handleMcp(
       'send_telegram_message',
       {
         description:
-          'Send a Telegram message from the bot to the configured owner chat. Give text for a plain message, and/or photo_url or video_url (direct public HTTPS file links) with an optional caption. Use this to answer the owner in Telegram after a Telegram notification arrives in a side chat.',
+          'Send a Telegram message from the bot to the configured owner chat. Give text for a plain message, and/or photo_url, video_url or audio_url (direct public HTTPS file links) with an optional caption. Use this to answer the owner in Telegram after a Telegram notification arrives in a side chat.',
         inputSchema: {
-          text: z.string().min(1).max(4000).optional().describe('Plain text message, or the caption when a photo or video is sent.'),
+          text: z.string().min(1).max(4000).optional().describe('Plain text message, or the caption when a photo, video or audio is sent.'),
           photo_url: z.string().url().optional().describe('Direct HTTPS URL of a photo to send.'),
           video_url: z.string().url().optional().describe('Direct HTTPS URL of a video to send.'),
+          audio_url: z.string().url().optional().describe('Direct HTTPS URL of an audio file to send.'),
         },
         annotations: {
           readOnlyHint: false,
@@ -238,18 +239,19 @@ export async function handleMcp(
           openWorldHint: true,
         },
       },
-      async ({ text, photo_url, video_url }) => {
+      async ({ text, photo_url, video_url, audio_url }) => {
         const token = env?.TELEGRAM_BOT_TOKEN
         const chat = (env?.TELEGRAM_CHAT_ID ?? env?.TELEGRAM_ALLOWED_USER_ID ?? '').split(',')[0]?.trim()
         if (!token) return failure('Set TELEGRAM_BOT_TOKEN in the Worker secrets.')
         if (!chat) return failure('Set TELEGRAM_CHAT_ID or TELEGRAM_ALLOWED_USER_ID in the Worker secrets.')
-        if (!text && !photo_url && !video_url) return failure('Give text, photo_url or video_url.')
-        const method = video_url ? 'sendVideo' : photo_url ? 'sendPhoto' : 'sendMessage'
+        if (!text && !photo_url && !video_url && !audio_url) return failure('Give text, photo_url, video_url or audio_url.')
+        const method = audio_url ? 'sendAudio' : video_url ? 'sendVideo' : photo_url ? 'sendPhoto' : 'sendMessage'
         const payload: Record<string, unknown> = { chat_id: chat }
+        if (audio_url) payload.audio = audio_url
         if (video_url) payload.video = video_url
         if (photo_url) payload.photo = photo_url
         if (text) {
-          if (video_url || photo_url) payload.caption = text.slice(0, 1024)
+          if (video_url || photo_url || audio_url) payload.caption = text.slice(0, 1024)
           else payload.text = text
         }
         const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {

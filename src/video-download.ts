@@ -259,7 +259,7 @@ async function sendOne(
   const attempts = resolveAttempts(url, kind)
   for (let i = 0; i < attempts.length; i++) {
     if (Date.now() > deadline) break
-    if (i > 0) await sleep(Math.min(10_000 * i, 45_000)) // rate limits need real backoff
+    if (i > 0) await sleep(Math.min(5_000 * i, 20_000))
     const direct = await attempts[i]()
     if (!direct) continue
     lastDirect = direct
@@ -284,7 +284,7 @@ async function sendOne(
   }
   await tg(token, 'sendMessage', {
     chat_id: chatId,
-    text: `معلش يا بيشو، ما قدرتش أنزّل ${label} من اللينك ده بعد كذا محاولة. ممكن يكون خاص أو المنصة قافلة التنزيل. جرّب تبعته تاني كمان شوية.`,
+    text: `لسه بحاول أنزّل ${label} يا بيشو بطريقة تانية ⏳`,
   }).catch(() => null)
   return false
 }

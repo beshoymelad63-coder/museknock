@@ -573,6 +573,21 @@ export class Inbox extends DurableObject<MuseBindings> {
           ms: Date.now() - started, at: new Date().toISOString(), log: resolveLog.slice(-30),
         })
         console.log('mk-download-done', job.choice, ok, 'ms', Date.now() - started)
+        if (!ok) {
+          // Cobalt instances refuse Worker egress for YouTube (429 /
+          // youtube.login) but work from Muse's VM. Hand the job to Muse
+          // in the Alerts chat; it downloads there and sends the file back
+          // to Beshoy in Telegram through send_telegram_message.
+          await this.enqueue({
+            key: `dl-fallback:${job.id}`,
+            source: 'telegram-download-fallback',
+            type: 'download_fallback',
+            text: JSON.stringify({
+              instruction: 'Beshoy asked the Telegram bot to download this link and the Worker could not (cobalt refuses Worker egress). Download it on the VM (cobalt liubquanti works from there; retry a few times, quality 480/360), then send the file to Beshoy in Telegram via the custom.museknock connector send_telegram_message (video_url/photo_url with a direct public link, or upload via Muse storage link if needed). Choice: ' + job.choice + '. If it truly fails, tell him in Telegram honestly.',
+              url: job.url, choice: job.choice, chatId: job.chatId,
+            }),
+          }).catch(() => null)
+        }
       } catch (error) {
         console.log(
           'mk-download-error',

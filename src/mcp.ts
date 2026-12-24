@@ -297,6 +297,57 @@ export async function handleMcp(
         return result({ ok: true, webhook: 'set' })
       },
     )
+
+    server.registerTool(
+      'telegram_diagnostics',
+      {
+        description:
+          'Report which bot the stored token belongs to (username/id from getMe), the registered webhook URL, pending update count and last webhook error from getWebhookInfo, plus the configured chat/allowed IDs. Returns no token or secret.',
+        annotations: { readOnlyHint: true, openWorldHint: true },
+      },
+      async () => {
+        const token = env?.TELEGRAM_BOT_TOKEN
+        if (!token) return failure('Set TELEGRAM_BOT_TOKEN in the Worker secrets.')
+        const [meRes, hookRes] = await Promise.all([
+          fetch(`https://api.telegram.org/bot${token}/getMe`),
+          fetch(`https://api.telegram.org/bot${token}/getWebhookInfo`),
+        ])
+        const me = (await meRes.json().catch(() => null)) as
+          | { ok?: boolean; result?: { id?: number; username?: string; first_name?: string }; description?: string }
+          | null
+        const hook = (await hookRes.json().catch(() => null)) as
+          | {
+              ok?: boolean
+              result?: {
+                url?: string
+                pending_update_count?: number
+                last_error_date?: number
+                last_error_message?: string
+                allowed_updates?: string[]
+              }
+              description?: string
+            }
+          | null
+        return result({
+          bot: me?.ok
+            ? { id: me.result?.id ?? null, username: me.result?.username ?? null, name: me.result?.first_name ?? null }
+            : { error: me?.description ?? 'HTTP ' + meRes.status },
+          webhook: hook?.ok
+            ? {
+                url: hook.result?.url ?? null,
+                pending: hook.result?.pending_update_count ?? null,
+                lastError: hook.result?.last_error_message ?? null,
+                lastErrorDate: hook.result?.last_error_date
+                  ? new Date(hook.result.last_error_date * 1000).toISOString()
+                  : null,
+                allowedUpdates: hook.result?.allowed_updates ?? null,
+              }
+            : { error: hook?.description ?? 'HTTP ' + hookRes.status },
+          configuredChatId: (env?.TELEGRAM_CHAT_ID ?? '').split(',')[0]?.trim() || null,
+          configuredAllowedUserId: (env?.TELEGRAM_ALLOWED_USER_ID ?? '').split(',')[0]?.trim() || null,
+        })
+      },
+    )
   }
 
   const transport = new WebStandardStreamableHTTPServerTransport({

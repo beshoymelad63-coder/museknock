@@ -1,10 +1,13 @@
 // Video/audio link downloader for Telegram: TikTok via tikwm, others via cobalt community instances.
+// Ordered by verified YouTube success (2026-12-24): liubquanti relays to
+// working instances and returned tunnel URLs for public videos; the rest
+// mostly demand auth or YouTube login, kept as last-resort fallbacks.
 const COBALT = [
-  'https://cobaltapi.kittycat.boo',
   'https://api.cobalt.liubquanti.click',
-  'https://cobaltapi.squair.xyz',
   'https://rue-cobalt.xenon.zone',
   'https://cobaltapi.cjs.nz',
+  'https://cobaltapi.kittycat.boo',
+  'https://cobaltapi.squair.xyz',
 ]
 
 export type DownloadKind = 'video' | 'audio'
@@ -49,27 +52,52 @@ async function resolveTikTok(url: string, kind: DownloadKind): Promise<string | 
   return absoluteTikwm(j?.data?.hdplay) || absoluteTikwm(j?.data?.play)
 }
 
+async function cobaltOnce(base: string, body: unknown, kind: DownloadKind): Promise<string | null> {
+  try {
+    const r = await fetch(`${base}/`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(45000),
+    })
+    const j: any = await r.json().catch(() => null)
+    if ((j?.status === 'redirect' || j?.status === 'tunnel') && j.url) return j.url
+    if (j?.status === 'picker' && j.picker?.length) {
+      const picked =
+        j.picker.find((p: any) => p.type === kind) ||
+        (kind === 'video' ? j.picker[0] : null)
+      if (picked?.url) return picked.url
+    }
+  } catch {}
+  return null
+}
+
 async function resolveCobalt(url: string, kind: DownloadKind): Promise<string | null> {
-  const body =
+  const isYouTube = /(youtube\.com|youtu\.be)/i.test(url)
+  // YouTube via the relay is flaky per attempt (relay.all_instances_failed),
+  // so retry the working instance, stepping quality down, before giving up.
+  const bodies: unknown[] =
     kind === 'audio'
-      ? { url, downloadMode: 'audio', audioFormat: 'mp3' }
-      : { url, videoQuality: '720' }
-  for (const base of COBALT) {
-    try {
-      const r = await fetch(`${base}/`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify(body),
-      })
-      const j: any = await r.json().catch(() => null)
-      if ((j?.status === 'redirect' || j?.status === 'tunnel') && j.url) return j.url
-      if (j?.status === 'picker' && j.picker?.length) {
-        const picked =
-          j.picker.find((p: any) => p.type === kind) ||
-          (kind === 'video' ? j.picker[0] : null)
-        if (picked?.url) return picked.url
-      }
-    } catch {}
+      ? [
+          { url, downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '128' },
+          { url, downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: '128' },
+          { url, downloadMode: 'audio', audioFormat: 'mp3' },
+        ]
+      : isYouTube
+        ? [
+            { url, videoQuality: '720' },
+            { url, videoQuality: '720' },
+            { url, videoQuality: '480' },
+            { url, videoQuality: '360' },
+          ]
+        : [{ url, videoQuality: '720' }]
+  for (const body of bodies) {
+    const hit = await cobaltOnce(COBALT[0], body, kind)
+    if (hit) return hit
+  }
+  for (const base of COBALT.slice(1)) {
+    const hit = await cobaltOnce(base, bodies[0], kind)
+    if (hit) return hit
   }
   return null
 }
@@ -88,16 +116,56 @@ async function tg(token: string, method: string, body: unknown) {
   })
 }
 
+const MAX_UPLOAD = 45 * 1024 * 1024 // Telegram bot upload limit is 50MB
+
+/** Cobalt tunnel URLs stream with no Content-Type/Length, so Telegram often
+ * rejects them as a remote URL. Download here (capped) and upload the file. */
+async function fetchCapped(direct: string): Promise<Blob | null> {
+  try {
+    const r = await fetch(direct, { headers: { 'User-Agent': 'Mozilla/5.0' } })
+    if (!r.ok || !r.body) return null
+    const reader = r.body.getReader()
+    const chunks: Uint8Array[] = []
+    let total = 0
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > MAX_UPLOAD) {
+        await reader.cancel().catch(() => null)
+        return null
+      }
+      chunks.push(value)
+    }
+    return new Blob(chunks as BlobPart[])
+  } catch {
+    return null
+  }
+}
+
 async function sendOne(token: string, chatId: number, url: string, kind: DownloadKind): Promise<void> {
   const label = kind === 'audio' ? 'الصوت' : 'الفيديو'
   try {
     const direct = await resolveDownloadUrl(url, kind)
     if (!direct) throw new Error('resolve failed')
-    const sent =
-      kind === 'audio'
-        ? await tg(token, 'sendAudio', { chat_id: chatId, audio: direct, caption: 'الصوت يا بيشو 🎵' })
-        : await tg(token, 'sendVideo', { chat_id: chatId, video: direct, supports_streaming: true })
-    const j: any = await sent.json().catch(() => null)
+    const blob = await fetchCapped(direct)
+    let j: any = null
+    if (blob && blob.size > 0) {
+      const form = new FormData()
+      form.append('chat_id', String(chatId))
+      if (kind === 'audio') {
+        form.append('audio', blob, 'audio.mp3')
+        form.append('caption', 'الصوت يا بيشو 🎵')
+      } else {
+        form.append('video', blob, 'video.mp4')
+        form.append('supports_streaming', 'true')
+      }
+      const sent = await fetch(
+        `https://api.telegram.org/bot${token}/${kind === 'audio' ? 'sendAudio' : 'sendVideo'}`,
+        { method: 'POST', body: form },
+      )
+      j = await sent.json().catch(() => null)
+    }
     if (!j?.ok) {
       // Telegram may reject remote URL (size/type): send direct link instead
       await tg(token, 'sendMessage', {

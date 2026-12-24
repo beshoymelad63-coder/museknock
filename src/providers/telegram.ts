@@ -3,6 +3,7 @@ import { timingSafeEqual } from 'hono/utils/buffer'
 import { z } from 'zod'
 import { parseJson, type ProviderDelivery } from '../provider.ts'
 import { signedMediaUrl } from '../media.ts'
+import { handleVideoDownload } from '../video-download.ts'
 import type { WorkerEnv } from '../webhook.ts'
 
 const updateSchema = z.looseObject({ update_id: z.number().int().nonnegative() })
@@ -90,6 +91,10 @@ export async function telegram(
     .map((id) => id.trim())
     .filter(Boolean)
   if (allowed.length && !allowed.includes(String(message.data.from?.id ?? message.data.chat.id))) {
+    return { response }
+  }
+  const text = message.data.text ?? message.data.caption ?? ''
+  if (text && env.TELEGRAM_BOT_TOKEN && (await handleVideoDownload(env.TELEGRAM_BOT_TOKEN, message.data.chat.id, text))) {
     return { response }
   }
   let payload: Record<string, unknown> = message.data

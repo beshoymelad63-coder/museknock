@@ -127,11 +127,15 @@ function resolveAttempts(url: string, kind: DownloadKind): Array<() => Promise<s
         ]
       : isYouTube
         ? [
-            { url, videoQuality: '720' },
-            { url, videoQuality: '720' },
             { url, videoQuality: '480' },
             { url, videoQuality: '480' },
             { url, videoQuality: '360' },
+            { url, videoQuality: '360' },
+            { url, videoQuality: '720' },
+            { url, videoQuality: '480' },
+            { url, videoQuality: '360' },
+            { url, videoQuality: '360' },
+            { url, videoQuality: '480' },
             { url, videoQuality: '360' },
           ]
         : [
@@ -235,7 +239,7 @@ async function sendOne(
   url: string,
   kind: DownloadKind,
   deadline: number,
-): Promise<void> {
+): Promise<boolean> {
   const label = kind === 'audio' ? 'الصوت' : 'الفيديو'
   let lastDirect: string | null = null
   let tooLargeDirect: string | null = null
@@ -253,7 +257,7 @@ async function sendOne(
       continue
     }
     if (file.state !== 'ok') continue // empty/failed tunnel: resolve again
-    if (await uploadToTelegram(token, chatId, kind, file.blob)) return
+    if (await uploadToTelegram(token, chatId, kind, file.blob)) return true
     // Upload failed twice; a fresh resolve may give a working tunnel, but
     // keep this direct link as the fallback if nothing better turns up.
   }
@@ -263,12 +267,13 @@ async function sendOne(
       chat_id: chatId,
       text: `ما قدرتش أبعته ك${label === 'الصوت' ? 'صوت' : 'فيديو'} (ممكن حجمه كبير)، ده لينك تنزيل ${label} المباشر:\n${fallback}`,
     }).catch(() => null)
-    return
+    return false
   }
   await tg(token, 'sendMessage', {
     chat_id: chatId,
     text: `معلش يا بيشو، ما قدرتش أنزّل ${label} من اللينك ده بعد كذا محاولة. ممكن يكون خاص أو المنصة قافلة التنزيل. جرّب تبعته تاني كمان شوية.`,
   }).catch(() => null)
+  return false
 }
 
 /**
@@ -282,7 +287,7 @@ export async function runDownloadChoice(
   url: string,
   choice: DownloadChoice,
   deadline = Date.now() + 15 * 60_000,
-): Promise<void> {
+): Promise<boolean> {
   const progress =
     choice === 'both'
       ? 'بنزّل الفيديو والصوت يا بيشو ⏳'
@@ -290,8 +295,10 @@ export async function runDownloadChoice(
         ? 'بنزّل الصوت يا بيشو ⏳'
         : 'بنزّل الفيديو يا بيشو ⏳'
   await tg(token, 'sendMessage', { chat_id: chatId, text: progress }).catch(() => null)
-  if (choice === 'both' || choice === 'video') await sendOne(token, chatId, url, 'video', deadline)
-  if (choice === 'both' || choice === 'audio') await sendOne(token, chatId, url, 'audio', deadline)
+  let ok = true
+  if (choice === 'both' || choice === 'video') ok = (await sendOne(token, chatId, url, 'video', deadline)) && ok
+  if (choice === 'both' || choice === 'audio') ok = (await sendOne(token, chatId, url, 'audio', deadline)) && ok
+  return ok
 }
 
 async function queueOrRun(

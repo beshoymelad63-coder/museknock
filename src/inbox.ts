@@ -525,6 +525,16 @@ export class Inbox extends DurableObject<MuseBindings> {
     return { duplicate: false }
   }
 
+  downloadStatus() {
+    return {
+      jobs: this.downloadJobs().map((j) => ({
+        id: j.id, url: j.url, choice: j.choice, state: j.state, starts: j.starts,
+        createdAt: new Date(j.createdAt).toISOString(),
+      })),
+      last: this.ctx.storage.kv.get('tg-download-last') ?? null,
+    }
+  }
+
   private nextDownloadAt(): number | null {
     const jobs = this.downloadJobs()
     if (!jobs.length) return null
@@ -539,6 +549,11 @@ export class Inbox extends DurableObject<MuseBindings> {
       const jobs = this.downloadJobs()
       const job = jobs[0]
       if (!job) return
+      if (job.state === 'running' && Date.now() - (job.startedAt ?? job.createdAt) < 16 * 60_000) {
+        // Alarm recovery wake while this job is still downloading in
+        // another invocation: do not start it a second time.
+        return
+      }
       if (!token || job.starts >= 2) {
         // No way to deliver, or already recovered once after a crash.
         this.saveDownloadJobs(jobs.slice(1))
@@ -551,8 +566,12 @@ export class Inbox extends DurableObject<MuseBindings> {
       const started = Date.now()
       try {
         const deadline = Math.max(job.createdAt + 15 * 60_000, Date.now() + 3 * 60_000)
-        await runDownloadChoice(token, job.chatId, job.url, job.choice, deadline)
-        console.log('mk-download-done', job.choice, 'ms', Date.now() - started)
+        const ok = await runDownloadChoice(token, job.chatId, job.url, job.choice, deadline)
+        this.ctx.storage.kv.put('tg-download-last', {
+          id: job.id, url: job.url, choice: job.choice, ok,
+          ms: Date.now() - started, at: new Date().toISOString(),
+        })
+        console.log('mk-download-done', job.choice, ok, 'ms', Date.now() - started)
       } catch (error) {
         console.log(
           'mk-download-error',

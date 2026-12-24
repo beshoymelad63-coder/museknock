@@ -20,6 +20,8 @@ type DeliveryControls = Pick<
   | 'createBrowserSetupLink'
   | 'createSettingsLink'
   | 'sendTestNotification'
+  | 'queueTelegramDownload'
+  | 'downloadStatus'
 >
 
 const readOnly = { readOnlyHint: true, openWorldHint: false }
@@ -355,10 +357,32 @@ export async function handleMcp(
             : { error: hook?.description ?? 'HTTP ' + hookRes.status },
           configuredChatId: (env?.TELEGRAM_CHAT_ID ?? '').split(',')[0]?.trim() || null,
           configuredAllowedUserId: (env?.TELEGRAM_ALLOWED_USER_ID ?? '').split(',')[0]?.trim() || null,
+          downloads: await inbox.downloadStatus(),
         })
       },
     )
   }
+
+  server.registerTool(
+    'telegram_download_test',
+    {
+      description:
+        'Queue a video/audio download job exactly like a Telegram link message, sending the result to the configured owner chat. Use to verify the downloader end to end.',
+      inputSchema: {
+        url: z.string().url(),
+        choice: z.enum(['video', 'audio', 'both']).default('video'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+    },
+    async ({ url, choice }) => {
+      const chatId = Number((env?.TELEGRAM_CHAT_ID ?? '').split(',')[0]?.trim())
+      if (!chatId) return failure('Set TELEGRAM_CHAT_ID in the Worker secrets.')
+      const queued = await inbox.queueTelegramDownload({
+        id: `test:${Date.now()}`, chatId, url, choice,
+      })
+      return result({ queued: true, duplicate: queued.duplicate })
+    },
+  )
 
   const transport = new WebStandardStreamableHTTPServerTransport({
     enableJsonResponse: true,
